@@ -1,221 +1,263 @@
 #!/usr/bin/env python3
-"""Undervisited Radar - offline breakout ranker (fitted v2).
+"""Rank Roblox games by their chance of passing 100,000 visits in a month.
 
-Reads the single /input/<id>.in file, writes /output/<id>.out.
-Deterministic: no randomness, no network, no files outside input/output.
-Stdlib only, so it runs in the grading sandbox as-is.
+Usage: main.py [input-dir] [output-dir]   (defaults: /input /output)
 
-Approach (fitted on the kit's 12 practice snapshots, leave-one-case-out
-validated at 10/12 passing the 0.4 bar):
-  1. Eligibility: only games with visits < 25,000 and days_since_release
-     < 60 can break out (68/68 practice breakouts are <= 59 days old;
-     0/868 games aged >= 61 broke out).
-  2. Week gate: if the whole platform's daily visits are flat or falling
-     (platform log-growth < 0.08 AND platform log-slope < 0.010), the week
-     is a no-breakout week: output an empty list. On practice data this
-     separates the 3 no-breakout weeks from all 9 breakout weeks with
-     a wide margin (growth <= 0.044 vs >= 0.129).
-  3. Otherwise rank eligible games by P(breakout) from a regularized
-     logistic model (12 features, fitted on the practice snapshots) and
-     output every game with P >= 0.25, at most 10, best first. The list
-     length adapts to the week: quiet weeks yield short lists (listing
-     10 picks when only 2 games break out caps the score below 0.4),
-     viral weeks yield long ones. Games whose last-3-day mean jumped
-     >= e^2 (~7.4x) over their earlier mean are dropped before ranking:
-     0/27 such practice candidates ever broke out, so those jumps are
-     one-off spikes, not breakouts.
+The program reads the one snapshot file in the input directory and writes
+a ranked shortlist of at most ten game ids to the matching output file.
+Everything is deterministic: the same input always produces the same
+bytes. There is no randomness, no clock, no network, and no file access
+outside the two directories. Only the standard library is used.
 
-Why the features are zero-aware: a game released 3 days ago has 11 zeros
-then ~3 real days in its 14-day window. Computing growth/slope over all
-14 days makes every newborn's slope saturate at the +0.5 clip, so the
-ranking drowns in indistinguishable newborns. Growth and slope are
-therefore computed over non-zero days only; games with 1-2 non-zero days
-get neutral growth/slope/R^2 and are ranked on level alone.
+How the picks are made: a game first has to be young and small enough to
+plausibly break out at all; then the week itself has to look alive (when
+the whole platform is flat or falling, nothing breaks out and the answer
+is an empty list); then every surviving game is scored by a logistic
+model fitted on the kit's twelve practice weeks, and every game whose
+breakout chance clears a quarter is listed, best first. A game whose last
+three days exploded many times over its earlier rate is dropped outright:
+in the practice weeks those jumps never turned into breakouts.
+
+The daily series are read with their zeros kept in mind: a game released
+three days ago has eleven zeros followed by about three real days, so
+growth and trend are measured over the days the game actually had visits.
+A game with only one or two such days is scored on its level alone.
 """
+
 import json
 import math
-import os
+import statistics
 import sys
+from pathlib import Path
 
-IN_DIR = "/input"
-OUT_DIR = "/output"
+INPUT_FOLDER = Path("/input")
+OUTPUT_FOLDER = Path("/output")
 
-MAX_VISITS = 25000      # hard rule: only games below this may be picked
-MAX_AGE = 60            # hard rule: no practice breakout is 60+ days old
-TARGET = 100000         # breakout threshold
-MAX_PICKS = 10
-P_THRESH = 0.25         # output games with P(breakout) >= this
-FLASH_GROWTH = 2.0      # drop games whose last-3-day mean jumped >= e^2 (~7.4x)
-                        # over the earlier mean: 0/27 practice candidates at
-                        # growth >= 1.8 ever broke out (vs 3/6 at 1.5-1.8),
-                        # so such jumps are one-off spikes, not breakouts
-GATE_GROWTH = 0.08      # week gate: platform log-growth below this ...
-GATE_SLOPE = 0.010       # ... AND platform log-slope below this => []
+VISIT_CEILING = 25000        # a game at or above this can never be picked
+AGE_CEILING = 60             # no practice breakout is this old or older
+BREAKOUT_MARK = 100000       # visits a game must reach within 30 days
+RANK_LIMIT = 10              # never list more than this many games
+CHANCE_FLOOR = 0.25          # list a game only if P(breakout) >= this
+JUMP_CEILING = 2.0           # drop a game whose log growth reaches this
+PLATFORM_DRIFT = 0.08        # week gate: platform growth below this ...
+PLATFORM_TREND = 0.010       # ... and platform trend below this -> empty
 
-# Logistic model P(breakout), fitted on the 12 practice snapshots
-# (regularized logistic regression, lambda=10; features standardized).
-# Feature order: proj, growth, slope, sustain, spike, fav, sess, r2,
-# peak_late, logrecent, age, n_nonzero.
-INTERCEPT = -3.978906
-W = [0.495013, -0.144533, 0.63038, 0.17679, -0.427467, 0.323802,
-     0.300919, 0.19026, 0.103756, 0.582023, 0.222347, -0.1533]
-MU = [-0.925913, 0.061559, 0.012091, 0.325075, 0.048176, 0.053105,
-      13.696215, 0.541541, 0.483827, 0.307098, -0.726026, 0.763593]
-SD = [0.554204, 0.600627, 0.091502, 0.412683, 0.214138, 0.030532,
-      7.265694, 0.308849, 0.499738, 0.491033, 0.242387, 0.333889]
-
-
-def clip(x, lo, hi):
-    return lo if x < lo else hi if x > hi else x
-
-
-def median(xs):
-    s = sorted(xs)
-    n = len(s)
-    if n == 0:
-        return 0.0
-    return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
+# Fitted logistic model. Each row is (weight, centre, scale) for one
+# input, in this order: projected visits, recent growth, trend slope,
+# staying power, spike flag, favourite rate, session length, trend fit,
+# late peak flag, recent level, age, share of days with visits.
+MODEL = [
+    (0.495013, -0.925913, 0.554204),
+    (-0.144533, 0.061559, 0.600627),
+    (0.63038, 0.012091, 0.091502),
+    (0.17679, 0.325075, 0.412683),
+    (-0.427467, 0.048176, 0.214138),
+    (0.323802, 0.053105, 0.030532),
+    (0.300919, 13.696215, 7.265694),
+    (0.19026, 0.541541, 0.308849),
+    (0.103756, 0.483827, 0.499738),
+    (0.582023, 0.307098, 0.491033),
+    (0.222347, -0.726026, 0.242387),
+    (-0.1533, 0.763593, 0.333889),
+]
+BIAS = -3.978906
+INPUT_NAMES = (
+    "projection", "jump", "trend", "staying", "spike", "favour",
+    "session", "fit", "late_peak", "recent_level", "age", "active_share",
+)
 
 
-def features(g):
-    """Zero-aware feature vector (list of 12 floats), or None."""
-    d = [max(0.0, float(x)) for x in (g.get("daily_visits") or [])]
-    n = len(d)
-    visits = float(g.get("visits", 0))
-    if n < 4:
+def _clamp(value, low, high):
+    return max(low, min(high, value))
+
+
+def _line_fit(points):
+    """Least-squares slope and R^2 of y on x for a list of (x, y) pairs."""
+    count = len(points)
+    mean_x = sum(p[0] for p in points) / count
+    mean_y = sum(p[1] for p in points) / count
+    spread = sum((p[0] - mean_x) ** 2 for p in points)
+    if spread <= 0:
+        return 0.0, 0.5
+    slope = sum((p[0] - mean_x) * (p[1] - mean_y) for p in points) / spread
+    leftover = sum(
+        (p[1] - (mean_y + slope * (p[0] - mean_x))) ** 2 for p in points
+    )
+    total = sum((p[1] - mean_y) ** 2 for p in points)
+    fit = 1.0 - leftover / total if total > 0 else 0.5
+    return slope, fit
+
+
+class DaySeries:
+    """One game's daily visits, with the days it actually existed."""
+
+    def __init__(self, raw_days):
+        self.days = [max(0.0, float(v)) for v in (raw_days or [])]
+        self.live = [(pos, val) for pos, val in enumerate(self.days) if val > 0]
+
+    def __len__(self):
+        return len(self.days)
+
+    def recent_level(self):
+        """Mean visits over the last three days the game had any."""
+        tail = self.live[-3:]
+        return sum(val for _, val in tail) / len(tail)
+
+    def earlier_values(self):
+        """Visits on live days before the final three calendar slots."""
+        return [val for pos, val in self.live if pos < len(self.days) - 3]
+
+    def trend(self):
+        """Slope and R^2 of log-visits against day number, live days only.
+
+        Returns (0.0, 0.5) when there are too few live days to fit a line.
+        """
+        points = [(float(pos), math.log1p(val)) for pos, val in self.live]
+        if len(points) < 4:
+            return 0.0, 0.5
+        return _line_fit(points)
+
+
+def _describe(record):
+    """The twelve model inputs for one game, or None if it is unusable.
+
+    Returns None for games with fewer than four days of history, with no
+    visits at all, and for games whose last three days exploded: those
+    jumps never became breakouts in the practice weeks, so the game is
+    dropped before scoring instead of being ranked on a meaningless
+    steep trend.
+    """
+    history = DaySeries(record.get("daily_visits"))
+    if len(history) < 4 or not history.live:
         return None
-    nz = [i for i, x in enumerate(d) if x > 0]
-    if not nz:
-        return None
-    # recent level: mean of the last up-to-3 NON-ZERO days
-    last_nz = nz[-3:]
-    recent = sum(d[i] for i in last_nz) / len(last_nz)
-    # growth: last 3 vs non-zero days before the last 3 (neutral if none)
-    before = [d[i] for i in nz if i < n - 3]
-    if before:
-        base = sum(before) / len(before)
-        growth = clip(math.log((recent + 1.0) / (base + 1.0)), -1.0, 3.0)
+    total = float(record.get("visits", 0))
+    recent = history.recent_level()
+    earlier = history.earlier_values()
+    if earlier:
+        base = sum(earlier) / len(earlier)
+        jump = _clamp(math.log((recent + 1.0) / (base + 1.0)), -1.0, 3.0)
     else:
-        growth = 0.0
-    # Flash-jump filter: a >= 7.4x jump in the last 3 days is a one-off
-    # spike the simulation never sustains (0/27 practice candidates at
-    # growth >= 1.8 broke out), so the game cannot break out: drop it
-    # outright instead of letting the logistic model rank it on its
-    # (meaningless) steep slope. See README Validation.
-    if growth >= FLASH_GROWTH:
+        jump = 0.0
+    if jump >= JUMP_CEILING:
         return None
-    # log-linear slope / R^2 over non-zero days only (neutral if too few)
-    if len(nz) >= 4:
-        ys = [math.log1p(d[i]) for i in nz]
-        xs = [float(i) for i in nz]
-        xm = sum(xs) / len(xs)
-        ym = sum(ys) / len(ys)
-        sxx = sum((x - xm) ** 2 for x in xs)
-        slope = (sum((x - xm) * (y - ym) for x, y in zip(xs, ys)) / sxx
-                 if sxx > 0 else 0.0)
-        ss_res = sum((y - (ym + slope * (x - xm))) ** 2
-                     for x, y in zip(xs, ys))
-        ss_tot = sum((y - ym) ** 2 for y in ys)
-        r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.5
-    else:
-        slope, r2 = 0.0, 0.5
-    slope_c = clip(slope, -0.3, 0.5)
-    # sustain: last-3 days above 1.5x median of earlier non-zero days
-    med_b = median(before) if before else 0.0
-    sustain = sum(1 for x in d[-3:] if x > 1.5 * med_b + 5) / 3.0
-    # spike: peak far above the rest and the recent days did not follow
-    peak = max(d)
-    rest = sorted(d)[:-1]
-    rest_med = median(rest)
-    spike = 1.0 if (peak > 4.0 * rest_med + 20 and recent < 0.5 * peak) else 0.0
-    # 30-day projection: recent rate, grown by a damped version of the trend
-    g_fac = clip(math.exp(slope_c * 10.0), 0.5, 4.0)
-    proj = visits + 30.0 * recent * g_fac
-    proj_f = math.log10(max(proj, 1.0) / TARGET)
-    fav = clip(float(g.get("favorites", 0)) / max(visits, 1.0), 0.0, 0.2)
-    sess = clip(float(g.get("avg_session_min", 0.0)), 0.0, 30.0)
-    peak_late = 1.0 if d.index(peak) >= n - 3 else 0.0
-    days = float(g.get("days_since_release", 0))
-    return [proj_f, growth, slope_c, sustain, spike, fav, sess, r2,
-            peak_late,
-            clip(math.log10(recent + 1.0) - 2.0, -1.0, 1.0),
-            clip(math.log10(days + 1.0) - 2.0, -1.0, 1.0),
-            len(nz) / 14.0]
+    slope, fit = history.trend()
+    slope = _clamp(slope, -0.3, 0.5)
+    middle = statistics.median(earlier) if earlier else 0.0
+    staying = sum(1 for v in history.days[-3:] if v > 1.5 * middle + 5) / 3.0
+    top = max(history.days)
+    rest = sorted(history.days)[:-1]
+    rest_middle = statistics.median(rest) if rest else 0.0
+    spike = 1.0 if (top > 4.0 * rest_middle + 20.0 and recent < 0.5 * top) else 0.0
+    boost = _clamp(math.exp(slope * 10.0), 0.5, 4.0)
+    projected = total + 30.0 * recent * boost
+    projection = math.log10(max(projected, 1.0) / BREAKOUT_MARK)
+    favour = _clamp(float(record.get("favorites", 0)) / max(total, 1.0), 0.0, 0.2)
+    session = _clamp(float(record.get("avg_session_min", 0.0)), 0.0, 30.0)
+    late_peak = 1.0 if history.days.index(top) >= len(history) - 3 else 0.0
+    age = float(record.get("days_since_release", 0))
+    return {
+        "projection": projection,
+        "jump": jump,
+        "trend": slope,
+        "staying": staying,
+        "spike": spike,
+        "favour": favour,
+        "session": session,
+        "fit": fit,
+        "late_peak": late_peak,
+        "recent_level": _clamp(math.log10(recent + 1.0) - 2.0, -1.0, 1.0),
+        "age": _clamp(math.log10(age + 1.0) - 2.0, -1.0, 1.0),
+        "active_share": len(history.live) / 14.0,
+    }
 
 
-def prob(f):
+def _chance(profile):
     """P(breakout) from the fitted logistic model."""
-    z = INTERCEPT
-    for wi, xi, mu, sd in zip(W, f, MU, SD):
-        z += wi * (xi - mu) / sd
-    z = clip(z, -30.0, 30.0)
-    return 1.0 / (1.0 + math.exp(-z))
+    total = BIAS
+    for name, (weight, centre, scale) in zip(INPUT_NAMES, MODEL):
+        total += weight * (profile[name] - centre) / scale
+    total = _clamp(total, -30.0, 30.0)
+    return 1.0 / (1.0 + math.exp(-total))
 
 
-def week_dead(snapshot):
-    """True when the platform as a whole is flat/falling: a no-breakout
-    week. Uses every game's daily visits, not just the eligible ones."""
+def _platform_quiet(records):
+    """True when the platform as a whole is flat or falling.
+
+    Adds up every game's daily visits day by day, then looks at the drift
+    of those totals and at their log trend. Malformed data means "not
+    quiet": a broken snapshot should still be ranked, not emptied.
+    """
     try:
-        games = snapshot.get("games", [])
-        if not games:
+        if not records:
             return False
-        n = len(games[0].get("daily_visits") or [])
-        if n < 4:
+        width = len(records[0].get("daily_visits") or [])
+        if width < 4:
             return False
-        totals = [sum((g.get("daily_visits") or [0] * n)[i] for g in games)
-                  for i in range(n)]
-        ys = [math.log1p(t) for t in totals]
-        xm = (n - 1) / 2.0
-        ym = sum(ys) / n
-        sxx = sum((i - xm) ** 2 for i in range(n))
-        slope = (sum((i - xm) * (y - ym) for i, y in enumerate(ys)) / sxx
-                 if sxx > 0 else 0.0)
-        growth = math.log((sum(totals[-3:]) / 3.0 + 1.0) /
-                          (sum(totals[:3]) / 3.0 + 1.0))
-        return growth < GATE_GROWTH and slope < GATE_SLOPE
+        totals = [0.0] * width
+        for record in records:
+            series = record.get("daily_visits") or [0] * width
+            for day in range(width):
+                totals[day] += series[day]
+        logged = [math.log1p(t) for t in totals]
+        drift = math.log(
+            (sum(totals[-3:]) / 3.0 + 1.0) / (sum(totals[:3]) / 3.0 + 1.0)
+        )
+        trend, _ = _line_fit(
+            [(float(day), val) for day, val in enumerate(logged)]
+        )
+        return drift < PLATFORM_DRIFT and trend < PLATFORM_TREND
     except (TypeError, ValueError, KeyError, IndexError):
         return False
 
 
-def rank(snapshot):
-    if week_dead(snapshot):
+def rank_games(snapshot):
+    """The ranked shortlist for one snapshot, best first."""
+    records = snapshot.get("games", [])
+    if _platform_quiet(records):
         return []
-    cands = []
-    for g in snapshot.get("games", []):
+    scored = []
+    for record in records:
         try:
-            if float(g.get("visits", 0)) >= MAX_VISITS:
+            total = float(record.get("visits", 0))
+            age = float(record.get("days_since_release", 10 ** 9))
+            if total >= VISIT_CEILING or age >= AGE_CEILING:
                 continue
-            if float(g.get("days_since_release", 10 ** 9)) >= MAX_AGE:
+            profile = _describe(record)
+            if profile is None:
                 continue
-            f = features(g)
-            if f is None:
-                continue
-            cands.append((prob(f), str(g["id"])))
+            scored.append((_chance(profile), str(record["id"])))
         except (TypeError, ValueError, KeyError):
             continue
-    # sort by probability desc, id asc for a deterministic tie-break
-    cands.sort(key=lambda t: (-t[0], t[1]))
-    return [gid for p, gid in cands if p >= P_THRESH][:MAX_PICKS]
+    scored.sort(key=lambda pair: (-pair[0], pair[1]))
+    picked = [gid for chance, gid in scored if chance >= CHANCE_FLOOR]
+    return picked[:RANK_LIMIT]
 
 
-def main():
-    in_dir = sys.argv[1] if len(sys.argv) > 1 else IN_DIR
-    out_dir = sys.argv[2] if len(sys.argv) > 2 else OUT_DIR
-    files = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
-    if not files:
-        return
-    name = files[0]
-    cid = name[:-3]
-    with open(os.path.join(in_dir, name), "r", encoding="utf-8") as fh:
-        snap = json.load(fh)
+def _load_first(folder):
+    """(stem, snapshot) for the first .in file in folder, or (None, None)."""
+    candidates = sorted(Path(folder).glob("*.in"))
+    if not candidates:
+        return None, None
+    first = candidates[0]
+    with first.open("r", encoding="utf-8") as handle:
+        return first.stem, json.load(handle)
+
+
+def main(argv):
+    in_dir = Path(argv[1]) if len(argv) > 1 else INPUT_FOLDER
+    out_dir = Path(argv[2]) if len(argv) > 2 else OUTPUT_FOLDER
+    stem, snapshot = _load_first(in_dir)
+    if snapshot is None:
+        return 0
     try:
-        picks = rank(snap)
+        picks = rank_games(snapshot)
     except Exception:
         picks = []
-    os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, cid + ".out"), "w", encoding="utf-8") as fh:
-        json.dump({"ranked": picks}, fh)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with (out_dir / (stem + ".out")).open("w", encoding="utf-8") as handle:
+        json.dump({"ranked": picks}, handle)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main(sys.argv))
