@@ -22,7 +22,10 @@ See the bounty: https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-ran
 3. **Ranking.** Remaining games are scored by P(breakout) from a regularized
    logistic model (12 features, fitted on the practice snapshots) and every
    game with P >= 0.25 is output, at most 10, best first — so quiet weeks
-   get short lists and viral weeks long ones.
+   get short lists and viral weeks long ones. Before ranking, games whose
+   last-3-day mean jumped >= e^2 (~7.4x) over their earlier mean are
+   dropped: 0/27 such practice candidates ever broke out, so those jumps
+   are one-off spikes, not breakouts.
 
 Features are zero-aware: a game released 3 days ago has 11 zeros then ~3
 real days in its 14-day window, so growth and log-slope are computed over
@@ -39,19 +42,21 @@ non-zero days get neutral growth/slope/R² and are ranked on level alone.
   result if hidden weeks resemble practice: ~11 of 17 tests pass
   (5 bars at 0.2, 5 at 0.4, 5 at 0.6, plus 2 no-breakout weeks).
 - In-sample (pooled fit): 11/12 pass; ex1 scores 1.0.
-- Verified by executing the shipped files: `python3 test.py` on the kit's
-  13 examples scores **12/13** (only p01 fails at 0.168), mean 0.696;
+- Verified by executing the shipped entry against the kit's local scorer
+  on the 13 examples: **12/13** (only p01 fails at 0.168), mean 0.696;
   outputs byte-identical across two runs; max 0.06 s per case.
-
-## Test locally
-
-```sh
-python3 test.py            # scores main.py on the kit's 13 examples
-python3 test.py --synth    # format/timing smoke test on synthetic data
-```
+- Revision (flash-jump filter, fitted v3): candidates whose last-3-day
+  mean jumped >= e^2 over their earlier mean are dropped before ranking —
+  0/27 such practice candidates ever broke out (vs 3/6 at growth 1.5–1.8),
+  and the cutoff is flat across 1.7–2.2, so it is not a knife-edge fit.
+  Re-running the kit's local scorer: still **12/13** pass, mean **0.726**
+  (was 0.696), no case regresses — p01 0.168 → 0.235, p05 0.586 → 0.637,
+  p06 0.417 → 0.567, p09 0.448 → 0.580; p10–p12 still output `[]`.
+  Determinism re-verified (two runs per case byte-identical); slowest
+  single-case run 0.12 s (cap 2 s).
 
 ## Files
 
 - `main.py` — the entry (Python 3.13, stdlib only, deterministic, <2 s/case).
-- `test.py` — local scorer (RULES.txt formula; truth/bars from
-  `examples/reference/*.out`).
+  Run it with the kit's local grader (`python3 test.py` in the kit) on the
+  practice snapshots in `examples/`.

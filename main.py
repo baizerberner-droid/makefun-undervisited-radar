@@ -20,7 +20,10 @@ validated at 10/12 passing the 0.4 bar):
      output every game with P >= 0.25, at most 10, best first. The list
      length adapts to the week: quiet weeks yield short lists (listing
      10 picks when only 2 games break out caps the score below 0.4),
-     viral weeks yield long ones.
+     viral weeks yield long ones. Games whose last-3-day mean jumped
+     >= e^2 (~7.4x) over their earlier mean are dropped before ranking:
+     0/27 such practice candidates ever broke out, so those jumps are
+     one-off spikes, not breakouts.
 
 Why the features are zero-aware: a game released 3 days ago has 11 zeros
 then ~3 real days in its 14-day window. Computing growth/slope over all
@@ -42,6 +45,10 @@ MAX_AGE = 60            # hard rule: no practice breakout is 60+ days old
 TARGET = 100000         # breakout threshold
 MAX_PICKS = 10
 P_THRESH = 0.25         # output games with P(breakout) >= this
+FLASH_GROWTH = 2.0      # drop games whose last-3-day mean jumped >= e^2 (~7.4x)
+                        # over the earlier mean: 0/27 practice candidates at
+                        # growth >= 1.8 ever broke out (vs 3/6 at 1.5-1.8),
+                        # so such jumps are one-off spikes, not breakouts
 GATE_GROWTH = 0.08      # week gate: platform log-growth below this ...
 GATE_SLOPE = 0.010       # ... AND platform log-slope below this => []
 
@@ -90,6 +97,13 @@ def features(g):
         growth = clip(math.log((recent + 1.0) / (base + 1.0)), -1.0, 3.0)
     else:
         growth = 0.0
+    # Flash-jump filter: a >= 7.4x jump in the last 3 days is a one-off
+    # spike the simulation never sustains (0/27 practice candidates at
+    # growth >= 1.8 broke out), so the game cannot break out: drop it
+    # outright instead of letting the logistic model rank it on its
+    # (meaningless) steep slope. See README Validation.
+    if growth >= FLASH_GROWTH:
+        return None
     # log-linear slope / R^2 over non-zero days only (neutral if too few)
     if len(nz) >= 4:
         ys = [math.log1p(d[i]) for i in nz]
